@@ -1,0 +1,54 @@
+--- a/src/webhook-server.ts
++++ b/src/webhook-server.ts
+@@ -7,7 +7,9 @@
+  * Multiple Chat instances can register adapters — each adapter name maps
+  * to its owning Chat instance.
+  */
++import fs from 'fs';
+ import http from 'http';
++import path from 'path';
+
+ import type { Chat } from 'chat';
+
+@@ -22,6 +24,13 @@ interface WebhookEntry {
+
+ const routes = new Map<string, WebhookEntry>();
+ let server: http.Server | null = null;
++let sharedFilesDir: string | null = null;
++
++/** Register a directory to serve at /files/:filename */
++export function registerSharedFilesDir(dir: string): void {
++  fs.mkdirSync(dir, { recursive: true });
++  sharedFilesDir = dir;
++}
+
+ /** Convert Node.js IncomingMessage to a Web API Request. */
+ async function toWebRequest(req: http.IncomingMessage): Promise<Request> {
+@@ -84,6 +93,27 @@ function ensureServer(): void {
+   server = http.createServer(async (req, res) => {
+     const url = req.url || '/';
+
++    // Route: /files/:filename
++    const filesMatch = url.match(/^\/files\/([^/?]+)$/);
++    if (filesMatch && sharedFilesDir) {
++      const filename = path.basename(filesMatch[1]);
++      const filepath = path.join(sharedFilesDir, filename);
++      if (!fs.existsSync(filepath)) {
++        res.writeHead(404, { 'Content-Type': 'text/plain' });
++        res.end('Not found');
++        return;
++      }
++      const ext = path.extname(filename).toLowerCase();
++      const mimeTypes: Record<string, string> = {
++        '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
++        '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf',
++      };
++      const contentType = mimeTypes[ext] || 'application/octet-stream';
++      res.writeHead(200, { 'Content-Type': contentType });
++      fs.createReadStream(filepath).pipe(res);
++      return;
++    }
++
+     // Route: /webhook/{adapterName}
+     const match = url.match(/^\/webhook\/([^/?]+)/);
+     if (!match) {

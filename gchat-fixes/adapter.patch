@@ -1,0 +1,130 @@
+diff --git a/dist/index.js b/dist/index.js
+index e4bc1ccacfe6670a3acd80ef0b13409225c777f4..2523f2441b556796b806fea46f5ff91b49d86c07 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -626,13 +626,15 @@ var GoogleChatAdapter = class {
+     this.pubsubTopic = config.pubsubTopic ?? process.env.GOOGLE_CHAT_PUBSUB_TOPIC;
+     this.impersonateUser = config.impersonateUser ?? process.env.GOOGLE_CHAT_IMPERSONATE_USER;
+     this.endpointUrl = config.endpointUrl;
++    this.fileServeDir = config.fileServeDir ?? null;
++    this.fileServeUrl = config.fileServeUrl ?? null;
+     this.googleChatProjectNumber = config.googleChatProjectNumber ?? process.env.GOOGLE_CHAT_PROJECT_NUMBER;
+     this.pubsubAudience = config.pubsubAudience ?? process.env.GOOGLE_CHAT_PUBSUB_AUDIENCE;
+     const apiRootUrl = config.apiUrl ?? process.env.GOOGLE_CHAT_API_URL;
+     let authClient;
+     const scopes = [
+       "https://www.googleapis.com/auth/chat.bot",
+-      "https://www.googleapis.com/auth/chat.messages.readonly",
++      "https://www.googleapis.com/auth/chat.messages",
+       "https://www.googleapis.com/auth/chat.messages.reactions.create",
+       "https://www.googleapis.com/auth/chat.messages.reactions",
+       "https://www.googleapis.com/auth/chat.spaces.create"
+@@ -683,9 +685,8 @@ var GoogleChatAdapter = class {
+           email: this.credentials.client_email,
+           key: this.credentials.private_key,
+           scopes: [
+-            "https://www.googleapis.com/auth/chat.spaces",
+-            "https://www.googleapis.com/auth/chat.spaces.create",
+-            "https://www.googleapis.com/auth/chat.messages.readonly"
++            
++            "https://www.googleapis.com/auth/chat.messages"
+           ],
+           subject: this.impersonateUser
+         });
+@@ -697,9 +698,7 @@ var GoogleChatAdapter = class {
+       } else if (this.useADC) {
+         const impersonatedAuth = new auth.GoogleAuth({
+           scopes: [
+-            "https://www.googleapis.com/auth/chat.spaces",
+-            "https://www.googleapis.com/auth/chat.spaces.create",
+-            "https://www.googleapis.com/auth/chat.messages.readonly"
++            "https://www.googleapis.com/auth/chat.messages"
+           ],
+           clientOptions: {
+             subject: this.impersonateUser
+@@ -1395,11 +1394,33 @@ var GoogleChatAdapter = class {
+     const { spaceName, threadName } = this.decodeThreadId(threadId);
+     try {
+       const files = extractFiles(message);
+-      if (files.length > 0) {
+-        this.logger.warn(
+-          "File uploads are not yet supported for Google Chat. Files will be ignored.",
+-          { fileCount: files.length }
+-        );
++      const fileCards = [];
++      if (files.length > 0 && this.fileServeDir && this.fileServeUrl) {
++        const { writeFileSync } = await import("fs");
++        const { join, extname } = await import("path");
++        const { randomUUID } = await import("crypto");
++        for (const file of files) {
++          try {
++            const raw = file.data instanceof Buffer ? file.data
++              : file.data instanceof ArrayBuffer ? Buffer.from(file.data)
++              : Buffer.from(await file.data.arrayBuffer());
++            const ext = extname(file.filename || "file") || ".bin";
++            const id = `${randomUUID()}${ext}`;
++            writeFileSync(join(this.fileServeDir, id), raw);
++            const publicUrl = `${this.fileServeUrl}/${id}`;
++            const isImage = /\.(png|jpg|jpeg|gif|webp)$/i.test(ext);
++            if (isImage) {
++              fileCards.push({ widgets: [{ image: { imageUrl: publicUrl, altText: file.filename || "image" } }] });
++            } else {
++              fileCards.push({ widgets: [{ decoratedText: { text: `<a href="${publicUrl}">${file.filename || "attachment"}</a>` } }] });
++            }
++            this.logger.debug("GChat: serving file via local URL", { filename: file.filename, publicUrl });
++          } catch (err) {
++            this.logger.warn("GChat: failed to serve file", { filename: file.filename, err: err?.message });
++          }
++        }
++      } else if (files.length > 0) {
++        this.logger.warn("File serving not configured — set fileServeDir and fileServeUrl", { fileCount: files.length });
+       }
+       const card = extractCard(message);
+       if (card) {
+@@ -1442,10 +1463,12 @@ var GoogleChatAdapter = class {
+       });
+       const response = await this.chatApi.spaces.messages.create({
+         parent: spaceName,
+-        // Required to reply in an existing thread
+         messageReplyOption: threadName ? "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD" : void 0,
+         requestBody: {
+-          text,
++          text: text || void 0,
++          cardsV2: fileCards.length > 0
++            ? fileCards.map((sections, i) => ({ cardId: `file-${i}`, card: { sections: [sections] } }))
++            : void 0,
+           thread: threadName ? { name: threadName } : void 0
+         }
+       });
+@@ -1522,6 +1545,7 @@ var GoogleChatAdapter = class {
+    * Create an Attachment object from a Google Chat attachment.
+    */
+   createAttachment(att) {
++    this.logger.warn("GChat raw attachment", { att: JSON.stringify(att) });
+     const url = att.downloadUri || void 0;
+     const resourceName = att.attachmentDataRef?.resourceName || void 0;
+     let type = "file";
+@@ -1550,11 +1574,18 @@ var GoogleChatAdapter = class {
+   }
+   async fetchAttachmentData(resourceName, url) {
+     if (resourceName) {
+-      const res = await this.chatApi.media.download(
+-        { resourceName },
+-        { responseType: "arraybuffer" }
+-      );
+-      return Buffer.from(res.data);
++      const api = this.impersonatedChatApi || this.chatApi;
++      try {
++        this.logger.debug("GChat media.download attempt", { resourceName });
++        const res = await api.media.download(
++          { resourceName, alt: "media" },
++          { responseType: "arraybuffer" }
++        );
++        return Buffer.from(res.data);
++      } catch (dlErr) {
++        this.logger.warn("GChat media.download failed, trying URL fallback", { resourceName, err: dlErr?.message, status: dlErr?.response?.status, body: JSON.stringify(dlErr?.response?.data) });
++        if (!url) throw dlErr;
++      }
+     }
+     if (!url) {
+       throw new NetworkError("gchat", "No URL or resourceName available");

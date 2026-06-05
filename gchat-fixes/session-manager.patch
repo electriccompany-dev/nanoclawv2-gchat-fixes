@@ -1,0 +1,26 @@
+--- a/src/session-manager.ts
++++ b/src/session-manager.ts
+@@ -283,9 +283,14 @@ function extractAttachmentFiles(
+   const attachments = parsed.attachments as Array<Record<string, unknown>> | undefined;
+   if (!Array.isArray(attachments)) return contentStr;
+
+-  if (!isSafeAttachmentName(messageId)) {
+-    log.warn('Rejecting unsafe inbound message id', { messageId });
+-    return contentStr;
++  // Sanitize message IDs that contain path separators (e.g. Google Chat IDs like
++  // "spaces/XXX/messages/YYY") — replace slashes and colons with underscores so
++  // the ID is safe to use as a single directory-name component.
++  const safeMessageId = isSafeAttachmentName(messageId)
++    ? messageId
++    : messageId.replace(/[/\\:]/g, '_');
++  if (safeMessageId !== messageId) {
++    log.debug('Sanitized unsafe inbound message id for attachment path', { messageId, safeMessageId });
+   }
+
+   let changed = false;
+@@ -302,7 +307,7 @@ function extractAttachmentFiles(
+       });
+     }
+
+-    const inboxDir = path.join(sessionDir(agentGroupId, sessionId), 'inbox', messageId);
++    const inboxDir = path.join(sessionDir(agentGroupId, sessionId), 'inbox', safeMessageId);
